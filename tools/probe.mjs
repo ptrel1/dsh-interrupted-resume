@@ -1,102 +1,68 @@
 /**
- * 离线探针：不启动 dsh，直接对真实 ~/.dsh/sessions 调 scanOnce 的筛选逻辑。
- * 用法：node tools/probe.mjs            —— 只统计（dryRun 强制 true）
- *       node tools/probe.mjs --inspect  —— 额外打印候选会话的明细
- * 目的：先证明「筛选」在真实数据上是对的，再谈「注入」。
+ * 离线探针：不启动 dsh，直接对真实 ~/.dsh/sessions 跑只读分析（与 host 同一套函数）。
+ * 用法：node tools/probe.mjs            —— 扫描窗口内会话，统计官方续跑消息 + 待处理中断
+ *       node tools/probe.mjs --inspect  —— 额外打印明细
  */
-import { DEFAULTS, withinWindow, tailTurnEnd, buildPromptText, requestIdFor } from '../lib/index.js'
-import { readdirSync, statSync, existsSync, readFileSync } from 'node:fs'
+import { DEFAULTS, analyzeSessionLog, isInterruptedTail, findSessionLog } from '../lib/index.js'
+import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { zstdDecompressSync } from 'node:zlib'
 
 const HOME = process.env.DSH_HOME && process.env.DSH_HOME.length > 0 ? process.env.DSH_HOME : join(homedir(), '.dsh')
 const SESSIONS = join(HOME, 'sessions')
 const now = Date.now()
 const WINDOW = Number(process.env.PROBE_WINDOW_MS ?? DEFAULTS.promptWindowMs)
+const INSPECT = process.argv.includes('--inspect')
 
-function tailOf(filePath) {
-  if (!existsSync(filePath)) return undefined
-  let text
-  try {
-    text = zstdDecompressSync(readFileSync(filePath)).toString('utf8')
-  } catch {
-    return undefined
-  }
-  const lines = text.split('\n')
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]
-    if (!line || !line.trim()) continue
-    let e
-    try { e = JSON.parse(line) } catch { continue }
-    if (e?.type === 'turn/end') return { kind: String(e?.data?.reason?.kind ?? ''), time: Number(e.time ?? 0), turn: Number(e?.data?.turn ?? -1) }
-  }
-  return undefined
-}
-
-function lastUserMessageAt(filePath) {
-  if (!existsSync(filePath)) return 0
-  let text
-  try { text = zstdDecompressSync(readFileSync(filePath)).toString('utf8') } catch { return 0 }
-  const lines = text.split('\n')
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]
-    if (!line || !line.trim()) continue
-    let e
-    try { e = JSON.parse(line) } catch { continue }
-    if (e?.type === 'user/message' && e?.data?.source?.kind === 'user') return Number(e.time ?? 0)
-  }
-  return 0
-}
-
-const stats = { scanned: 0, inWindow: 0, interrupted: 0, aborted: 0, other: 0 }
-const hits = []
-const byKind = {}
-
-function walk(dir) {
+function walkDirs(dir) {
+  const out = []
   for (const name of readdirSync(dir)) {
     const p = join(dir, name)
     let st
     try { st = statSync(p) } catch { continue }
     if (!st.isDirectory()) continue
-    if (name.startsWith('session-')) {
-      const f = ['session.v4.jsonl.zstd', 'session.jsonl.zstd', 'session.v3.jsonl.zstd']
-        .map(n => join(p, n)).find(q => existsSync(q))
-      if (!f) continue
-      stats.scanned++
-      const tail = tailOf(f)
-      const kind = tail?.kind ?? 'none'
-      byKind[kind] = (byKind[kind] ?? 0) + 1
-      if (kind === 'interrupted') stats.interrupted++
-      else if (kind === 'aborted') stats.aborted++
-      else stats.other++
-      const lastUser = lastUserMessageAt(f)
-      const inWindow = lastUser > 0 && now - lastUser <= WINDOW
-      if (inWindow) {
-        stats.inWindow++
-        if (kind === 'interrupted') hits.push({ dir: name, mtime: new Date(Math.max(lastUser, tail?.time ?? 0)).toISOString(), turn: tail.turn })
-      }
-    } else {
-      walk(p)
-    }
+    if (name.startsWith('session-')) out.push(name)
+    else out.push(...walkDirs(p))
+  }
+  return out
+}
+
+const sessionIds = existsSync(SESSIONS) ? walkDirs(SESSIONS) : []
+let scanned = 0
+let officialSessions = 0
+let officialTotal = 0
+const pending = []
+const officialHits = []
+
+for (const sessionId of sessionIds) {
+  const file = findSessionLog(sessionId)
+  if (file === undefined) continue
+  let size = 0
+  let mtime = 0
+  try { size = statSync(file).size; mtime = statSync(file).mtimeMs } catch { continue }
+  if (size > DEFAULTS.maxSessionBytes) continue
+  // 窗口：用日志 mtime 近似（list().updatedAt 需要 sessionController）
+  if (now - mtime > WINDOW) continue
+  const a = analyzeSessionLog(file)
+  if (a === undefined) continue
+  scanned++
+  if (a.officialCount > 0) {
+    officialSessions++
+    officialTotal += a.officialCount
+    officialHits.push({ sessionId, count: a.officialCount, lastAt: a.officialLastAt })
+  }
+  if (a.tail && isInterruptedTail(a.tail)) {
+    pending.push({ sessionId, turn: a.tail.turn, kind: a.tail.kind, innerKind: a.tail.innerKind, time: a.tail.time, size })
   }
 }
 
-if (!existsSync(SESSIONS)) {
-  console.log('no sessions dir: ' + SESSIONS)
-  process.exit(1)
+console.log('DSH_HOME     =', HOME)
+console.log('window(ms)   =', WINDOW, '(' + (WINDOW / 3600000).toFixed(1) + 'h)')
+console.log('sessions     =', sessionIds.length)
+console.log('scanned      =', scanned)
+console.log('official resumes seen in logs =', officialTotal, 'in', officialSessions, 'session(s)')
+console.log('pending interrupted           =', pending.length)
+if (INSPECT) {
+  for (const h of officialHits.slice(0, 20)) console.log('  [official]', h.sessionId, 'x' + h.count, new Date(h.lastAt).toISOString())
+  for (const p of pending.slice(0, 20)) console.log('  [pending] ', p.sessionId, 'turn', p.turn, p.kind, p.innerKind)
 }
-walk(SESSIONS)
-console.log('DSH_HOME      =', HOME)
-console.log('window(ms)    =', WINDOW, '(' + (WINDOW / 3600000).toFixed(1) + 'h)')
-console.log('scanned       =', stats.scanned)
-console.log('last user <= window =', stats.inWindow)
-console.log('turn/end kinds =', JSON.stringify(byKind))
-console.log('=> interrupted & in-window candidates =', hits.length)
-for (const h of hits.slice(0, 20)) console.log('   -', h.dir, 'turn', h.turn, h.mtime)
-console.log('')
-console.log('--- 注入文本样例 ---')
-console.log(buildPromptText(7))
-console.log('')
-console.log('--- 幂等 requestId 样例 ---')
-console.log(requestIdFor('session-abc', 7))
